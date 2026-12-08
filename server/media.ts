@@ -244,12 +244,23 @@ export type EnsureProxyResult = { assetId: string; height: number; path: string 
 const PROXY_FILE = /^proxy(_\d+)?\.mp4$/;
 const proxyFile = (assetId: string, height: number) => path.join(assetCache(assetId), `proxy_${height}.mp4`);
 
-/** Builds in flight, one per asset: a second request joins instead of starting a second ffmpeg. */
+/** Builds in flight, one per asset **and resolved height**: different heights are different files. */
 const proxyJobs = new Map<string, Promise<EnsureProxyResult>>();
+const proxyKey = (assetId: string, height: number) => `${assetId}:${height}`;
 
 /**
- * Build (or reuse) a browser-friendly H.264 copy of a video source. One build per asset at a time: a second
- * request joins the first instead of spawning another ffmpeg. `force` ignores an already-built file but still joins.
+ * The newest build request per asset, and the newest delete, from one counter. A build may only write the
+ * asset's proxy fields when it is still the newest request: otherwise a slower, older build would leave the
+ * asset pointing at a height nobody asked for last.
+ */
+const proxyLatest = new Map<string, number>();
+/** Highest purge sequence per asset: a build that began before the delete removes its own file. */
+const proxyPurged = new Map<string, number>();
+let proxySeq = 0;
+
+/**
+ * Build (or reuse) a browser-friendly H.264 copy of a video source. Identical requests (same asset, same
+ * resolved height) share one ffmpeg run; a different height is a different output, so it builds alongside.
  *
  * A `reason` may be passed when the caller already knows why the source needs a proxy (import probes once);
  * otherwise the source is probed here, and a file that needs no proxy is skipped with a reason.
@@ -259,14 +270,18 @@ export async function ensureProxy(
   asset: Asset,
   opts: { height?: Settings['proxy']['height']; force?: boolean; reason?: ProxyReason | null } = {},
 ): Promise<EnsureProxyResult> {
-  const running = proxyJobs.get(asset.id);
+  const settings = loadSettings();
+  // Resolve first: `auto` and a fixed height that equals the source are the same output, so they share a build.
+  const height = proxyTargetHeight(asset.height, opts.height ?? settings.proxy.height);
+  const key = proxyKey(asset.id, height);
+  const running = proxyJobs.get(key);
   if (running) return running;
-  const job = buildProxy(projectId, asset, opts);
-  proxyJobs.set(asset.id, job);
-  job.then(
-    () => proxyJobs.delete(asset.id),
-    () => proxyJobs.delete(asset.id),
-  );
+  const job = buildProxy(projectId, asset, { height, force: opts.force, reason: opts.reason, settings });
+  proxyJobs.set(key, job);
+  const clear = () => {
+    if (proxyJobs.get(key) === job) proxyJobs.delete(key);
+  };
+  void job.then(clear, clear);
   return job;
 }
 
@@ -281,6 +296,8 @@ export async function rebuildProxy(projectId: string, assetId: string, opts: { h
 export function deleteProxy(projectId: string, assetId: string): boolean {
   const project = loadProject(projectId);
   if (!project.assets.some((a) => a.id === assetId)) throw Object.assign(new Error(`Asset not found: ${assetId}`), { status: 404 });
+  // Builds already running for this asset lose ownership; each removes its own file when it finishes.
+  proxyPurged.set(assetId, ++proxySeq);
   // No assetCache() here: it creates the folder, and deleting must not leave one behind.
   const dir = path.join(DIRS.cache, assetId.replace(/[^\w-]/g, ''));
   let removed = false;
@@ -308,12 +325,10 @@ export function deleteProxy(projectId: string, assetId: string): boolean {
 async function buildProxy(
   projectId: string,
   asset: Asset,
-  opts: { height?: Settings['proxy']['height']; force?: boolean; reason?: ProxyReason | null },
+  opts: { height: number; force?: boolean; reason?: ProxyReason | null; settings: Settings },
 ): Promise<EnsureProxyResult> {
+  const { height, settings } = opts;
   if (asset.kind !== 'video') return { skipped: 'Only video sources get a preview proxy' };
-  const settings = loadSettings();
-  const setting = opts.height ?? settings.proxy.height;
-  const height = proxyTargetHeight(asset.height, setting);
   if (!height) return { skipped: 'The source height is unknown, so there is no proxy height to build' };
   // An existing file at the same height is the very thing a proxy is: reuse it unless someone asked for a rebuild.
   if (!opts.force && asset.proxy && asset.proxyHeight === height && fs.existsSync(asset.proxy)) return { assetId: asset.id, height, path: asset.proxy };
@@ -323,9 +338,15 @@ async function buildProxy(
     if (reason === undefined) reason = await reasonForFile(asset.path, settings);
     if (!reason) return { skipped: 'This source plays in a browser, so it needs no proxy' };
   }
+  // Only a request that will actually write the asset's proxy fields takes ownership of them.
+  const seq = ++proxySeq;
+  proxyLatest.set(asset.id, seq);
   const out = proxyFile(asset.id, height);
   const job = startJob('proxy', projectId, async (update) => {
     update(0, `Preparing ${asset.name} for preview`);
+    // A build started before a delete must not register anything: it removes its own file on the way out.
+    const purgedSince = proxyPurged.get(asset.id) ?? 0;
+    const purged = () => (proxyPurged.get(asset.id) ?? 0) > purgedSince;
     const setState = (patch: (a: Asset) => void) =>
       mutate(projectId, (p: Project) => {
         const a = p.assets.find((x) => x.id === asset.id);
@@ -354,8 +375,21 @@ async function buildProxy(
           },
         },
       );
+      // The proxy was deleted while this build ran: its file is gone, and nothing should be reported as ready.
+      if (purged()) {
+        fs.rmSync(out, { force: true });
+        return { skipped: 'The proxy was removed while it was being built' };
+      }
+      // A newer request (another height) now owns the asset's fields, so this build only leaves its own file.
+      if (proxyLatest.get(asset.id) !== seq) return { assetId: asset.id, height, path: out };
     } catch (e) {
-      setState((a) => void (a.proxyStatus = 'error'));
+      // Deleting the file mid-encode makes ffmpeg fail: the caller asked for a build that is no longer wanted.
+      if (purged()) {
+        fs.rmSync(out, { force: true });
+        return { skipped: 'The proxy was removed while it was being built' };
+      }
+      // Only the newest request may report an error: an older, superseded build failing explains nothing.
+      if (proxyLatest.get(asset.id) === seq) setState((a) => void (a.proxyStatus = 'error'));
       throw e;
     }
     setState((a) => {
