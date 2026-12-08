@@ -141,6 +141,7 @@ For a studio over the internet, set `STUDIO_URL` to the https address and `STUDI
 | `import_media` | Import a file by absolute path; optionally place it on the timeline or as B-roll |
 | `import_media_url` | Download a video, audio or image file from a public link (for example a clip generated with Higgsfield) and add it; optionally place it on the timeline or as B-roll |
 | `add_clip` | Put an asset on the timeline, whole or a part of it |
+| `proxy_asset` | Build or rebuild an asset's browser-friendly preview copy, optionally at a chosen `height` (never larger than the source) |
 | `add_track`, `remove_track`, `update_track` | Add, delete, rename, mute or hide a layer |
 | `apply_layout` | Arrange the video layers: `single`, `stack` (one above the other), `side` (side by side), `pip` (picture in picture) |
 | `set_watermark` | A logo from an image in the project on every frame: corner, size, opacity, margin; `remove` takes it off |

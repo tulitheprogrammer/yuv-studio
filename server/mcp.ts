@@ -6,6 +6,8 @@ import { readFileSync } from 'node:fs';
 import { CAPTION_LANGS, CAPTION_PRESETS, EXPORT_PRESETS, FX_PRESETS, LAYOUTS, SFX, TITLE_PRESETS, TRANSITIONS } from '../shared/presets';
 import { STARTERS } from '../shared/starters';
 
+const PROXY_HEIGHT_CHOICES = ['auto', '2160', '1080', '720', '540'] as [string, ...string[]];
+
 const CAPTION_LANG_IDS = Object.keys(CAPTION_LANGS) as [string, ...string[]];
 const VERSION: string = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
@@ -338,6 +340,12 @@ export function createMcp(base: string, token = '', source: 'agent' | 'mcp' = 'm
   tool('add_caption', 'Add a caption by hand at a timeline time.', { projectId: pid, start: z.number(), text: z.string(), duration: z.number().optional() }, ({ projectId, ...rest }) => op(projectId, 'add_caption', rest));
   tool('merge_captions', 'Join a caption with the one after it.', { projectId: pid, clipId: z.string() }, ({ projectId, ...rest }) => op(projectId, 'merge_captions', rest));
   tool('add_sfx', `Add a built-in sound effect at a timeline time. Sounds: ${SFX.map((s) => s.id).join(', ')}.`, { projectId: pid, sfx: z.string(), start: z.number(), volume: z.number().optional() }, ({ projectId, ...rest }) => api('POST', `/api/projects/${projectId}/sfx`, rest));
+  tool(
+    'proxy_asset',
+    'Build (or rebuild) the browser-friendly preview copy of a video asset. Sources a browser plays poorly get one automatically; use this to rebuild one that looks wrong, or to make one at a chosen height. height: the target height, never larger than the source. Returns the updated asset with proxyHeight, or "skipped" with the reason no proxy is needed.',
+    { projectId: pid, assetId: z.string().describe('Asset id from get_project'), height: z.enum(PROXY_HEIGHT_CHOICES).optional().describe('auto = the source height; otherwise a cap, e.g. 1080'), force: z.boolean().optional().describe('Rebuild even when a good proxy already exists') },
+    (a) => api('POST', `/api/projects/${a.projectId}/assets/${a.assetId}/proxy`, { height: a.height, force: a.force }),
+  );
   tool(
     'list_voices',
     'List text-to-speech voices (Cartesia). mine = only the voices of this account, including cloned ones. Returns id, name, language and gender. Use the id with speak.',
