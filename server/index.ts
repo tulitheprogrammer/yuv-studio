@@ -20,11 +20,12 @@ import { addBrandBumper, applyBrand, createBrand, getBrand, listBrands, listStar
 import { exportProject } from './export';
 import { mountUploads } from './uploads';
 import { downloadMedia } from './fetchUrl';
-import { assetCache, buildThumbs, getPeaks, importAsset, mediaExt, thumbTime, run, FFMPEG } from './media';
+import { assetCache, buildThumbs, deleteProxy, ensureProxy, getPeaks, importAsset, mediaExt, rebuildProxy, thumbTime, run, FFMPEG } from './media';
 import { createMcp } from './mcp';
 import { ensureSfx, sfxPath } from './sfx';
 import { DATA, DIRS, ROOT, bus, deleteProject, jobs, listProjects, loadProject, mutate, saveProject, startJob } from './store';
-import { loadSettings, publicSettings, saveSettings } from './settings';
+import { loadSettings, PROXY_HEIGHTS, publicSettings, saveSettings } from './settings';
+import type { Settings } from './settings';
 import { checkPython, transcribe, transcriptionStatus } from './transcribe';
 import type { Lang } from './transcribe';
 import { cloneVoice, listVoices, speak, voicePreview } from './voice';
@@ -434,6 +435,37 @@ app.get('/api/projects/:id/assets/:aid/thumb/:i', async (req, res) => {
   }
 });
 app.get('/api/projects/:id/assets/:aid/peaks', wrap((req) => getPeaks(asset(loadProject(pid(req)), String(req.params.aid)))));
+
+/** Height for a proxy request: absent = the setting, otherwise one of PROXY_HEIGHTS; anything else is a 400. */
+function proxyHeight(v: any): Settings['proxy']['height'] | undefined {
+  if (v == null || v === '') return undefined;
+  const h = String(v);
+  if (!(PROXY_HEIGHTS as readonly string[]).includes(h)) fail(`height must be one of: ${PROXY_HEIGHTS.join(', ')}`);
+  return h as Settings['proxy']['height'];
+}
+
+/** Build or reuse an asset's preview proxy (height from the body or the settings; force rebuilds it). */
+app.post(
+  '/api/projects/:id/assets/:aid/proxy',
+  wrap(async (req) => {
+    const p = loadProject(pid(req));
+    const a = asset(p, String(req.params.aid));
+    const height = proxyHeight(req.body?.height);
+    const force = req.body?.force === true;
+    // A build reads the source from this computer's disk, so it follows the same rule as importing by path:
+    // from the internet it is not allowed, only on the computer itself.
+    if ((req as any).remote) throw new Error('Building a proxy works only on the computer itself.');
+    const result = force ? await rebuildProxy(p.id, a.id, { height }) : await ensureProxy(p.id, a, { height });
+    return 'skipped' in result ? result : { ...result, asset: loadProject(p.id).assets.find((x) => x.id === a.id) };
+  }),
+);
+/** Remove an asset's preview proxy. The source stays, and the editor falls back to it. */
+app.delete('/api/projects/:id/assets/:aid/proxy', wrap((req) => {
+  const p = loadProject(pid(req));
+  const a = asset(p, String(req.params.aid));
+  deleteProxy(p.id, a.id);
+  return loadProject(p.id).assets.find((x) => x.id === a.id);
+}));
 
 // ---------- transcription and captions ----------
 

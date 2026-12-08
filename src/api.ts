@@ -87,6 +87,9 @@ export const api = {
   settings: () => req<any>('GET', '/api/settings'),
   saveSettings: (body: any) => req<any>('PUT', '/api/settings', body),
   peaks: (id: string, assetId: string) => req<{ rate: number; peaks: number[] }>('GET', `/api/projects/${id}/assets/${assetId}/peaks`),
+  /** Build or reuse an asset's preview proxy; resolves with the asset once it is ready (or `skipped` when none is needed). */
+  proxy: (id: string, assetId: string, opts: { height?: string; force?: boolean } = {}) => req<{ skipped?: string; assetId?: string; height?: number; asset?: Asset }>('POST', `/api/projects/${id}/assets/${assetId}/proxy`, opts),
+  removeProxy: (id: string, assetId: string) => req<Asset>('DELETE', `/api/projects/${id}/assets/${assetId}/proxy`),
 };
 
 /**
@@ -130,5 +133,7 @@ export async function uploadChunked(projectId: string, file: File, onProgress: (
   return req<Asset>('POST', `/api/uploads/${uploadId}/complete`);
 }
 
-export const assetUrl =(projectId: string, a: Asset) => `/api/projects/${projectId}/assets/${a.id}/file${a.proxy ? '?p=1' : ''}`;
+/** Editor URL of an asset's media: the proxy when it has one, unless `original` asks for the untouched source. */
+export const assetUrl = (projectId: string, a: Asset, opts: { original?: boolean } = {}) =>
+  `/api/projects/${projectId}/assets/${a.id}/file${!opts.original && a.proxy ? '?p=1' : ''}`;
 export const thumbUrl = (projectId: string, assetId: string, i: number) => `/api/projects/${projectId}/assets/${assetId}/thumb/${i}`;

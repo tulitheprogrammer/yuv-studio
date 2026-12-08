@@ -80,6 +80,12 @@ export function deleteProject(id: string) {
 
 export const jobs = new Map<string, Job>();
 
+/** Each job's promise, kept out of the job itself: a job is JSON sent to the browser, a promise is not. */
+const jobPromises = new WeakMap<Job, Promise<any>>();
+
+/** The promise behind a running job: resolves with its result, rejects when the job failed. */
+export const jobDone = (job: Job): Promise<any> => jobPromises.get(job) ?? Promise.resolve(job.result);
+
 export function startJob(kind: Job['kind'], projectId: string, run: (update: (progress: number, message?: string) => void, job: Job) => Promise<any>): Job {
   const job: Job = { id: uid('j_'), kind, projectId, status: 'running', progress: 0, message: '', createdAt: new Date().toISOString() };
   jobs.set(job.id, job);
@@ -93,17 +99,22 @@ export function startJob(kind: Job['kind'], projectId: string, run: (update: (pr
     }
   };
   bus.emit('job', job);
-  run(update, job)
+  const done = run(update, job)
     .then((result) => {
       job.status = 'done';
       job.progress = 1;
       job.result = result;
+      return result;
     })
     .catch((e) => {
       job.status = 'error';
       job.error = String(e?.message || e);
       console.error(`[job ${job.kind}]`, e);
+      throw e;
     })
     .finally(() => bus.emit('job', job));
+  jobPromises.set(job, done);
+  // A failed job must not surface as an unhandled rejection before a caller awaits it.
+  done.catch(() => {});
   return job;
 }

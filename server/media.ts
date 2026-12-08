@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { Peaks } from '../shared/ops';
 import type { Asset, Project, ProxyReason } from '../shared/types';
 import { uid } from '../shared/types';
-import { DIRS, mutate, startJob } from './store';
+import { DIRS, jobDone, loadProject, mutate, startJob } from './store';
 import { loadSettings } from './settings';
 import type { Settings } from './settings';
 
@@ -133,7 +133,7 @@ export async function importAsset(projectId: string, file: string, name?: string
   mutate(projectId, (p) => void p.assets.push(asset), origin);
   if (asset.kind === 'video') void buildThumbs(asset).catch((e) => console.error('[thumbs]', e.message));
   if (asset.hasAudio) void getPeaks(asset).catch((e) => console.error('[peaks]', e.message));
-  if (reason) buildProxy(projectId, asset);
+  if (reason) void ensureProxy(projectId, asset, { height: settings.proxy.height, reason }).catch((e) => console.error('[proxy]', e.message));
   return asset;
 }
 
@@ -194,36 +194,224 @@ export async function hasNvenc() {
   return nvenc;
 }
 
-/** Make a 1080p H.264 copy for files a browser cannot play well (HEVC, ProRes, MKV, 10-bit, tall sources). */
-function buildProxy(projectId: string, asset: Asset) {
-  startJob('proxy', projectId, async (update) => {
+/** An H.264 encoder that really works here, with the quality flags that suit it. */
+export interface ProxyEncoder {
+  name: 'h264_nvenc' | 'h264_videotoolbox' | 'libx264';
+  /** `-c:v` plus the encoder's own quality options. */
+  flags: string[];
+}
+
+/**
+ * Value for scale's height: `auto` keeps the source height, a fixed setting caps it.
+ * `min()` in the expression makes it never upscale: a 720p source stays 720p at every setting.
+ */
+export function proxyTargetHeight(sourceHeight: number | undefined, setting: Settings['proxy']['height']): number {
+  const src = Math.max(0, Math.round(Number(sourceHeight) || 0));
+  if (setting === 'auto') return src;
+  const target = Number(setting);
+  if (!Number.isFinite(target) || target <= 0) return src;
+  return src > 0 ? Math.min(target, src) : target;
+}
+
+// Quality per encoder: NVENC's constant-quality mode, VideoToolbox's q:v 60 (its scale is 1-100, 60 ≈ x264 crf 23),
+// and x264's veryfast/crf 23 the old builder already used. Probed once per process: an encoder listed by ffmpeg can
+// still fail at run time (no NVIDIA card, no VideoToolbox session), so each one proves itself with a real tiny encode.
+const ENCODERS: { name: ProxyEncoder['name']; flags: string[] }[] = [
+  { name: 'h264_nvenc', flags: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '24'] },
+  { name: 'h264_videotoolbox', flags: ['-c:v', 'h264_videotoolbox', '-q:v', '60'] },
+  { name: 'libx264', flags: ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23'] },
+];
+let encoderPick: Promise<ProxyEncoder> | null = null;
+/** The fastest of NVENC → VideoToolbox (macOS) → libx264 that actually encodes on this machine. Cached. */
+export function pickEncoder(): Promise<ProxyEncoder> {
+  encoderPick ??= (async () => {
+    for (const enc of ENCODERS) {
+      if (enc.name === 'h264_videotoolbox' && process.platform !== 'darwin') continue;
+      const works = await run(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=30:d=0.2', '-c:v', enc.name, '-f', 'null', '-'])
+        .then(() => true)
+        .catch(() => false);
+      if (works) return enc;
+    }
+    // libx264 is compiled into every normal ffmpeg; if even its probe failed, let the real encode report why.
+    return ENCODERS[ENCODERS.length - 1];
+  })();
+  return encoderPick;
+}
+
+export type EnsureProxyResult = { assetId: string; height: number; path: string } | { skipped: string };
+
+/** The finished proxies of an asset, keyed by height: proxy_1080.mp4, proxy_720.mp4… (plus the old proxy.mp4). */
+const PROXY_FILE = /^proxy(_\d+)?\.mp4$/;
+const proxyFile = (assetId: string, height: number) => path.join(assetCache(assetId), `proxy_${height}.mp4`);
+
+/** Builds in flight, one per asset **and resolved height**: different heights are different files. */
+const proxyJobs = new Map<string, Promise<EnsureProxyResult>>();
+const proxyKey = (assetId: string, height: number) => `${assetId}:${height}`;
+
+/**
+ * The newest build request per asset, and the newest delete, from one counter. A build may only write the
+ * asset's proxy fields when it is still the newest request: otherwise a slower, older build would leave the
+ * asset pointing at a height nobody asked for last.
+ */
+const proxyLatest = new Map<string, number>();
+/** Highest purge sequence per asset: a build that began before the delete removes its own file. */
+const proxyPurged = new Map<string, number>();
+let proxySeq = 0;
+
+/**
+ * Build (or reuse) a browser-friendly H.264 copy of a video source. Identical requests (same asset, same
+ * resolved height) share one ffmpeg run; a different height is a different output, so it builds alongside.
+ *
+ * A `reason` may be passed when the caller already knows why the source needs a proxy (import probes once);
+ * otherwise the source is probed here, and a file that needs no proxy is skipped with a reason.
+ */
+export async function ensureProxy(
+  projectId: string,
+  asset: Asset,
+  opts: { height?: Settings['proxy']['height']; force?: boolean; reason?: ProxyReason | null } = {},
+): Promise<EnsureProxyResult> {
+  const settings = loadSettings();
+  // Resolve first: `auto` and a fixed height that equals the source are the same output, so they share a build.
+  const height = proxyTargetHeight(asset.height, opts.height ?? settings.proxy.height);
+  const key = proxyKey(asset.id, height);
+  const running = proxyJobs.get(key);
+  if (running) return running;
+  const job = buildProxy(projectId, asset, { height, force: opts.force, reason: opts.reason, settings });
+  proxyJobs.set(key, job);
+  const clear = () => {
+    if (proxyJobs.get(key) === job) proxyJobs.delete(key);
+  };
+  void job.then(clear, clear);
+  return job;
+}
+
+/** Rebuild an asset's proxy from scratch, at the height the settings ask for. */
+export async function rebuildProxy(projectId: string, assetId: string, opts: { height?: Settings['proxy']['height'] } = {}): Promise<EnsureProxyResult> {
+  const asset = loadProject(projectId).assets.find((a) => a.id === assetId);
+  if (!asset) throw Object.assign(new Error(`Asset not found: ${assetId}`), { status: 404 });
+  return ensureProxy(projectId, asset, { ...opts, force: true });
+}
+
+/** Remove an asset's preview proxy files and clear its proxy fields. The source file is untouched. */
+export function deleteProxy(projectId: string, assetId: string): boolean {
+  const project = loadProject(projectId);
+  if (!project.assets.some((a) => a.id === assetId)) throw Object.assign(new Error(`Asset not found: ${assetId}`), { status: 404 });
+  // Builds already running for this asset lose ownership; each removes its own file when it finishes.
+  proxyPurged.set(assetId, ++proxySeq);
+  // No assetCache() here: it creates the folder, and deleting must not leave one behind.
+  const dir = path.join(DIRS.cache, assetId.replace(/[^\w-]/g, ''));
+  let removed = false;
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {}
+  for (const name of names) {
+    if (!PROXY_FILE.test(name)) continue;
+    try {
+      fs.rmSync(path.join(dir, name), { force: true });
+      removed = true;
+    } catch {}
+  }
+  mutate(projectId, (p: Project) => {
+    const a = p.assets.find((x) => x.id === assetId);
+    if (!a) return;
+    delete a.proxy;
+    delete a.proxyHeight;
+    a.proxyStatus = 'none';
+  });
+  return removed;
+}
+
+async function buildProxy(
+  projectId: string,
+  asset: Asset,
+  opts: { height: number; force?: boolean; reason?: ProxyReason | null; settings: Settings },
+): Promise<EnsureProxyResult> {
+  const { height, settings } = opts;
+  if (asset.kind !== 'video') return { skipped: 'Only video sources get a preview proxy' };
+  if (!height) return { skipped: 'The source height is unknown, so there is no proxy height to build' };
+  // An existing file at the same height is the very thing a proxy is: reuse it unless someone asked for a rebuild.
+  if (!opts.force && asset.proxy && asset.proxyHeight === height && fs.existsSync(asset.proxy)) return { assetId: asset.id, height, path: asset.proxy };
+  let reason = opts.reason;
+  if (!opts.force) {
+    if (!settings.proxy.enabled) return { skipped: 'Preview proxies are turned off in the settings' };
+    if (reason === undefined) reason = await reasonForFile(asset.path, settings);
+    if (!reason) return { skipped: 'This source plays in a browser, so it needs no proxy' };
+  }
+  // Only a request that will actually write the asset's proxy fields takes ownership of them.
+  const seq = ++proxySeq;
+  proxyLatest.set(asset.id, seq);
+  const out = proxyFile(asset.id, height);
+  const job = startJob('proxy', projectId, async (update) => {
     update(0, `Preparing ${asset.name} for preview`);
+    // A build started before a delete must not register anything: it removes its own file on the way out.
+    const purgedSince = proxyPurged.get(asset.id) ?? 0;
+    const purged = () => (proxyPurged.get(asset.id) ?? 0) > purgedSince;
     const setState = (patch: (a: Asset) => void) =>
       mutate(projectId, (p: Project) => {
         const a = p.assets.find((x) => x.id === asset.id);
         if (a) patch(a);
       });
     setState((a) => void (a.proxyStatus = 'building'));
-    const out = path.join(assetCache(asset.id), 'proxy.mp4');
-    const codec = (await hasNvenc()) ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '24'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23'];
+    const enc = await pickEncoder();
+    // The audio map is optional: a silent source simply has no audio stream to take. Passing -c:a anyway is
+    // harmless when none is mapped, but the bitrate flags would do nothing, so they follow hasAudio.
+    const audio = asset.hasAudio ? ['-c:a', 'aac', '-b:a', '160k'] : [];
     try {
-      await run(FFMPEG, ['-v', 'error', '-progress', 'pipe:1', '-i', asset.path, '-vf', "scale=-2:'min(1080,ih)'", '-pix_fmt', 'yuv420p', ...codec, '-g', '30', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', '-y', out], {
-        onStdout: (s) => {
-          const m = /out_time_ms=(\d+)/.exec(s);
-          if (m && asset.duration) update(Number(m[1]) / 1e6 / asset.duration);
+      await run(
+        FFMPEG,
+        [
+          '-v', 'error', '-progress', 'pipe:1', '-i', asset.path,
+          '-map', '0:v:0', '-map', '0:a:0?',
+          '-vf', `scale=-2:'min(${height},ih)'`, '-pix_fmt', 'yuv420p',
+          ...enc.flags, '-g', '30',
+          ...audio,
+          '-movflags', '+faststart', '-y', out,
+        ],
+        {
+          onStdout: (s) => {
+            const m = /out_time_ms=(\d+)/.exec(s);
+            if (m && asset.duration) update(Number(m[1]) / 1e6 / asset.duration);
+          },
         },
-      });
+      );
+      // The proxy was deleted while this build ran: its file is gone, and nothing should be reported as ready.
+      if (purged()) {
+        fs.rmSync(out, { force: true });
+        return { skipped: 'The proxy was removed while it was being built' };
+      }
+      // A newer request (another height) now owns the asset's fields, so this build only leaves its own file.
+      if (proxyLatest.get(asset.id) !== seq) return { assetId: asset.id, height, path: out };
     } catch (e) {
-      setState((a) => void (a.proxyStatus = 'error'));
+      // Deleting the file mid-encode makes ffmpeg fail: the caller asked for a build that is no longer wanted.
+      if (purged()) {
+        fs.rmSync(out, { force: true });
+        return { skipped: 'The proxy was removed while it was being built' };
+      }
+      // Only the newest request may report an error: an older, superseded build failing explains nothing.
+      if (proxyLatest.get(asset.id) === seq) setState((a) => void (a.proxyStatus = 'error'));
       throw e;
     }
     setState((a) => {
       a.proxy = out;
-      a.proxyHeight = 1080;
+      a.proxyHeight = height;
       a.proxyStatus = 'ready';
+      // A forced rebuild of a source that plays as-is is a manual proxy; a known reason is kept or recorded.
+      a.proxyReason = reason || a.proxyReason || 'manual';
     });
-    return { assetId: asset.id };
+    return { assetId: asset.id, height, path: out };
   });
+  return jobDone(job);
+}
+
+/** Why a file needs a proxy under the current trigger setting; an unreadable source is reported as "no reason". */
+async function reasonForFile(file: string, settings: Settings): Promise<ProxyReason | null> {
+  try {
+    const info = await probe(file);
+    return proxyReasonFor({ kind: info.kind, codec: info.codec, ext: info.ext, pixFmt: info.pixFmt, height: info.height, trigger: settings.proxy.trigger });
+  } catch {
+    return null;
+  }
 }
 
 /** Extensions a stored media file may keep (they tell ffmpeg the container). Anything else is stored without one,

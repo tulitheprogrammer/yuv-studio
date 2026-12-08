@@ -29,6 +29,8 @@ From the same machine no authentication is needed. Through a public address ever
 | `GET /api/projects/:id/assets/:assetId/file` | The media file (supports ranges) |
 | `GET /api/projects/:id/assets/:assetId/thumb/:i` | Filmstrip picture |
 | `GET /api/projects/:id/assets/:assetId/peaks` | Waveform, 50 peaks per second |
+| `POST /api/projects/:id/assets/:aid/proxy` | `{ height?: 'auto' \| '2160' \| '1080' \| '720' \| '540', force? }`: build or reuse the preview proxy and wait for it. Answers `{ skipped: "..." }` when the source needs none; `force` rebuilds |
+| `DELETE /api/projects/:id/assets/:aid/proxy` | Remove the preview proxy files and clear `proxy`, `proxyHeight` and `proxyStatus`; returns the asset |
 
 ## Edit operations
 
