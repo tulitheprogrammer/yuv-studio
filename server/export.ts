@@ -165,7 +165,9 @@ export async function exportProject(src: Project, opts: ExportOpts, baseUrl: str
   const uses = new Map<string, Use[]>();
   const use = (asset: Asset, clip: Clip, v: boolean, a: boolean) => {
     const list = uses.get(asset.id) || [];
-    list.push({ clip, asset, from: clip.in, to: clip.in + clip.duration * clip.speed, v, a });
+    // A hand-written project file can carry any speed; a sane one keeps the input span meaningful.
+    const speed = Math.max(0.01, clip.speed || 1);
+    list.push({ clip, asset, from: clip.in, to: clip.in + clip.duration * speed, v, a });
     uses.set(asset.id, list);
   };
   for (const track of p.tracks) {
