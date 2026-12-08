@@ -5,6 +5,8 @@ import { z } from 'zod';
 import { readFileSync } from 'node:fs';
 import { CAPTION_LANGS, CAPTION_PRESETS, EXPORT_PRESETS, FX_PRESETS, LAYOUTS, SFX, TITLE_PRESETS, TRANSITIONS } from '../shared/presets';
 import { STARTERS } from '../shared/starters';
+import { OP_ARGS } from '../shared/op-schemas';
+import type { OpName } from '../shared/ops';
 
 const CAPTION_LANG_IDS = Object.keys(CAPTION_LANGS) as [string, ...string[]];
 const VERSION: string = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -28,6 +30,8 @@ export function createMcp(base: string, token = '', source: 'agent' | 'mcp' = 'm
     }
   };
   const op = (projectId: string, name: string, args: any) => api('POST', `/api/projects/${projectId}/ops`, { op: name, args });
+  /** The arguments a tool that is a plain op takes, from the one shared table (shared/op-schemas.ts). */
+  const opShape = (name: OpName) => OP_ARGS[name].shape as Record<string, z.ZodTypeAny>;
 
   const server = new McpServer({ name: 'yuv-studio', version: VERSION }, { instructions: `YUV.AI Studio is a video editor. Times are seconds on the timeline. Tracks are layers: the first track is the top layer. Positions (x, y) are the centre of an item as a fraction of the frame (0.5, 0.5 = centre); scale 1 fits a clip inside the frame. Call get_project to see the timeline before editing. To make the picture move (zoom in on a point, pan, fade) use add_zoom for a ready-made zoom or set_keyframe for full control; moves between keyframes are eased. To use material made elsewhere (AI video or image generators), pass its direct link to import_media_url. To put a clip in between others without overlaps use insert_clip; to change speed use set_speed (it moves the clips after it). For narration use list_voices and speak. The editor UI at ${base} updates live as you edit.` });
   const pid = z.string().describe('Project id, from list_projects or create_project');
@@ -103,7 +107,7 @@ export function createMcp(base: string, token = '', source: 'agent' | 'mcp' = 'm
   );
   tool('save_template', 'Save a project as a template: its canvas, layers, layout, titles and logo, without its video, audio or captions. New projects can start from it.', { projectId: pid, name: z.string() }, (a) => api('POST', '/api/templates', a));
   tool('get_project', 'Read the timeline: assets, tracks (top layer first) and every clip with its start and end time.', { projectId: pid }, (a) => api('GET', `/api/projects/${a.projectId}/summary`));
-  tool('set_project', 'Change the project name, frame size or frame rate (e.g. 1080x1920 for vertical, fps 60).', { projectId: pid, name: z.string().optional(), width: z.number().optional(), height: z.number().optional(), fps: z.number().optional() }, ({ projectId, ...rest }) => op(projectId, 'set_project', rest));
+  tool('set_project', 'Change the project name, frame size or frame rate (e.g. 1080x1920 for vertical, fps 60).', { projectId: pid, ...opShape('set_project') }, ({ projectId, ...rest }) => op(projectId, 'set_project', rest));
   tool(
     'import_media',
     'Import a video, audio or image file from this computer by its absolute path. With addToTimeline it is also placed on the timeline (broll: on a layer above the main video, muted).',
@@ -124,93 +128,93 @@ export function createMcp(base: string, token = '', source: 'agent' | 'mcp' = 'm
   tool(
     'add_clip',
     'Put an imported asset on the timeline. Use broll for B-roll or an overlay above the main video; use in/duration to take only part of the source.',
-    { projectId: pid, assetId: z.string(), start: z.number().optional(), trackId: z.string().optional(), broll: z.boolean().optional(), in: z.number().optional().describe('Offset into the source, seconds'), duration: z.number().optional() },
+    { projectId: pid, ...opShape('add_clip') },
     ({ projectId, ...rest }) => op(projectId, 'add_clip', rest),
   );
   tool(
     'add_text',
     `Add a title or text layer. Presets: ${TITLE_PRESETS.map((p) => p.id).join(', ')}. Hebrew and English are both supported.`,
-    { projectId: pid, text: z.string(), preset: z.string().optional(), start: z.number(), duration: z.number().optional(), x: z.number().optional(), y: z.number().optional(), scale: z.number().optional(), style: z.record(z.string(), z.any()).optional().describe('Overrides: fontFamily, fontWeight, fontSize, color, bgColor, strokeColor, strokeWidth, animIn, animOut...') },
+    { projectId: pid, ...opShape('add_text') },
     ({ projectId, x, y, scale, ...rest }) => op(projectId, 'add_text', { ...rest, transform: { ...(x != null && { x }), ...(y != null && { y }), ...(scale != null && { scale }) } }),
   );
   tool(
     'update_clip',
     `Change a clip. patch fields: start, duration, in, speed (set_speed also moves the clips after it), volume (1 = as recorded, 0..2), muted, fadeIn / fadeOut (audio fade, seconds), text, transform {x,y,scale,rotation,opacity}, fx {brightness,contrast,saturation,blur}, tin / tout {type,duration} (transition in / out: ${TRANSITIONS.map((t) => t.id).join(', ')}), style {...} for text.`,
-    { projectId: pid, clipId: z.string(), patch: z.record(z.string(), z.any()) },
+    { projectId: pid, ...opShape('update_clip') },
     ({ projectId, ...rest }) => op(projectId, 'update_clip', rest),
   );
   tool(
     'add_zoom',
     'Animate a zoom on a video, image or text clip. The picture moves smoothly towards a point and, when `end` is given, back to where it was. scale is how much closer (1.5 = one and a half times; below 1 zooms out). x / y are the point to zoom towards as fractions of the frame (0.5, 0.5 = centre; use the place of a face or of the thing being discussed). Without `end` the clip stays zoomed until it ends; with ramp equal to the clip length it becomes a slow push-in. It writes ordinary keyframes, which get_project shows.',
-    { projectId: pid, clipId: z.string(), start: z.number().optional().describe('Timeline time the zoom starts. Default: the start of the clip'), end: z.number().optional().describe('Timeline time the picture is back to normal'), scale: z.number().optional().describe('Default 1.5'), x: z.number().optional(), y: z.number().optional(), ramp: z.number().optional().describe('Seconds each move takes. Default 0.6'), ease: z.enum(['linear', 'ease-in', 'ease-out', 'ease-in-out', 'hold']).optional().describe('Default ease-in-out') },
+    { projectId: pid, ...opShape('add_zoom') },
     ({ projectId, ...rest }) => op(projectId, 'add_zoom', rest),
   );
   tool(
     'set_keyframe',
     'Pin how a clip looks at one moment: a keyframe. Between keyframes the clip glides from one to the next, so two keyframes with different scale make a zoom, different x / y make a pan, different opacity a fade. transform fields: x, y (centre, as fractions of the frame), scale (1 = fits the frame), rotation (degrees), opacity (0..1); fields left out keep what the clip shows at that time. ease shapes the move that ARRIVES at this keyframe: ease-in-out (smooth, the default), ease-in, ease-out, linear, or hold (stay, then jump). Calling it again at the same time changes that keyframe.',
-    { projectId: pid, clipId: z.string(), time: z.number().describe('Timeline time, seconds'), transform: z.object({ x: z.number().optional(), y: z.number().optional(), scale: z.number().optional(), rotation: z.number().optional(), opacity: z.number().optional() }).optional(), ease: z.enum(['linear', 'ease-in', 'ease-out', 'ease-in-out', 'hold']).optional() },
+    { projectId: pid, ...opShape('set_keyframe') },
     ({ projectId, ...rest }) => op(projectId, 'set_keyframe', rest),
   );
-  tool('remove_keyframes', 'Remove the keyframe at a timeline time, or all the animation of a clip when no time is given. The clip keeps the look of its first keyframe.', { projectId: pid, clipId: z.string(), time: z.number().optional() }, ({ projectId, ...rest }) => op(projectId, 'remove_keyframes', rest));
-  tool('move_clip', 'Move a clip to a new start time, optionally to another track of the same kind.', { projectId: pid, clipId: z.string(), start: z.number(), trackId: z.string().optional() }, ({ projectId, ...rest }) => op(projectId, 'move_clip', rest));
+  tool('remove_keyframes', 'Remove the keyframe at a timeline time, or all the animation of a clip when no time is given. The clip keeps the look of its first keyframe.', { projectId: pid, ...opShape('remove_keyframes') }, ({ projectId, ...rest }) => op(projectId, 'remove_keyframes', rest));
+  tool('move_clip', 'Move a clip to a new start time, optionally to another track of the same kind.', { projectId: pid, ...opShape('move_clip') }, ({ projectId, ...rest }) => op(projectId, 'move_clip', rest));
   tool(
     'insert_clip',
     'Put a clip in between others, the way dragging does in the editor: it goes in at `start` and the clips from there on move right to make room, so nothing overlaps. If `start` falls inside another clip, it goes before it (first half) or after it (second half). With ripple (default) the gap the clip left behind closes. trackId moves it to another layer of the same kind. Works for video, audio, caption and title clips. Use move_clip instead to place a clip freely, overlaps allowed.',
-    { projectId: pid, clipId: z.string(), start: z.number().describe('Timeline time to put it in at'), trackId: z.string().optional(), ripple: z.boolean().optional() },
+    { projectId: pid, ...opShape('insert_clip') },
     ({ projectId, ...rest }) => op(projectId, 'insert_clip', rest),
   );
   tool(
     'set_speed',
     'Change the speed of a video or audio clip: 0.5 is half speed (twice as long), 2 is double speed; 0.1 to 8. It keeps the same piece of the source, so the clip gets longer or shorter. Slower pushes the clips after it on its layer right so nothing overlaps; faster, with ripple (default), pulls them in. Keyframes stretch with the clip.',
-    { projectId: pid, clipId: z.string(), speed: z.number(), ripple: z.boolean().optional() },
+    { projectId: pid, ...opShape('set_speed') },
     ({ projectId, ...rest }) => op(projectId, 'set_speed', rest),
   );
   tool(
     'detach_audio',
     'Split the sound of a video clip off onto an audio layer as its own clip, at the same time, and mute the video clip. Then the sound can be moved, trimmed, faded or sped up on its own. Returns the new audio clip.',
-    { projectId: pid, clipId: z.string() },
+    { projectId: pid, ...opShape('detach_audio') },
     ({ projectId, ...rest }) => op(projectId, 'detach_audio', rest),
   );
   tool(
     'duplicate_clip',
     'Copy a clip with all its settings (transform, keyframes, looks, speed, fades) and put the copy right after it on the same layer, in the first free space.',
-    { projectId: pid, clipId: z.string() },
+    { projectId: pid, ...opShape('duplicate_clip') },
     ({ projectId, ...rest }) => op(projectId, 'duplicate_clip', rest),
   );
   tool(
     'move_clip_to_new_track',
     "Move a clip onto a new layer of its kind, made above the top layer of that kind ('above', e.g. to overlay it) or below the lowest one ('below'). start moves it in time as well.",
-    { projectId: pid, clipId: z.string(), where: z.enum(['above', 'below']), start: z.number().optional() },
+    { projectId: pid, ...opShape('move_clip_to_new_track') },
     ({ projectId, ...rest }) => op(projectId, 'move_clip_to_new_track', rest),
   );
   tool(
     'apply_layout',
     `Arrange the video layers on the frame: ${LAYOUTS.map((l) => `${l.id} (${l.label.toLowerCase()})`).join(', ')}. The top video layer gets the first place, the next layer the second (in pip the top layer is the small picture, the next one the full frame). Clips on those layers are fitted in, and clips added to them later too; animated clips keep their own motion. 'single' puts everything back full frame. Add layers first if needed; missing video layers are made.`,
-    { projectId: pid, layout: z.enum(LAYOUTS.map((l) => l.id) as [string, ...string[]]) },
+    { projectId: pid, ...opShape('apply_layout') },
     ({ projectId, ...rest }) => op(projectId, 'apply_layout', rest),
   );
   tool(
     'set_watermark',
     "Put a logo on every frame of the export (and the preview). assetId is an image already in the project (import_media first; a PNG with a transparent background works best). corner: tl, tr, bl or br (default br). size is its width as a fraction of the frame width (default 0.14), opacity 0..1 (default 0.85), margin from the edges as a fraction (default 0.035). Called again it changes only what is given. remove: true takes the logo off.",
-    { projectId: pid, assetId: z.string().optional(), corner: z.enum(['tl', 'tr', 'bl', 'br']).optional(), size: z.number().optional(), opacity: z.number().optional(), margin: z.number().optional(), remove: z.boolean().optional() },
+    { projectId: pid, ...opShape('set_watermark') },
     ({ projectId, ...rest }) => op(projectId, 'set_watermark', rest),
   );
   tool(
     'reshape_project',
     'Change the frame shape and lay the picture out again, e.g. a horizontal recording into a 9:16 reel (1080x1920) or back to 16:9 (1920x1080). Full-frame video and image clips are re-fitted: fill (default) covers the frame and crops the sides, fit shows the whole picture. Captions stay inside the new frame. Prefer this over exporting with a preset of another shape, which crops the finished frame and can cut captions.',
-    { projectId: pid, width: z.number(), height: z.number(), mode: z.enum(['fill', 'fit']).optional() },
+    { projectId: pid, ...opShape('reshape') },
     ({ projectId, ...rest }) => op(projectId, 'reshape', rest),
   );
   tool(
     'set_blend',
     "How a video or image clip mixes with the layers under it: normal, screen (black disappears, only the light stays: light leaks, dust, flares, film burns on black), lighten, multiply (white disappears: paper, texture, shade) or overlay (adds contrast: grain, textures). Works in the preview and the export.",
-    { projectId: pid, clipId: z.string(), blend: z.enum(['normal', 'screen', 'lighten', 'multiply', 'overlay']) },
+    { projectId: pid, ...opShape('set_blend') },
     ({ projectId, ...rest }) => op(projectId, 'set_blend', rest),
   );
   tool(
     'move_keyframe',
     'Move one keyframe of a clip to another moment, keeping its values. from and to are timeline times in seconds; get_project lists the keyframes (t is seconds from the clip start). Fails if another keyframe is already at the new time.',
-    { projectId: pid, clipId: z.string(), from: z.number(), to: z.number() },
+    { projectId: pid, ...opShape('move_keyframe') },
     ({ projectId, ...rest }) => op(projectId, 'move_keyframe', rest),
   );
   tool(
@@ -241,13 +245,13 @@ export function createMcp(base: string, token = '', source: 'agent' | 'mcp' = 'm
         ).id,
       ),
   );
-  tool('trim_clip',"Trim the start or the end of a clip to a timeline time (edge 'start' cuts the beginning, 'end' cuts the end).", { projectId: pid, clipId: z.string(), edge: z.enum(['start', 'end']), time: z.number() }, ({ projectId, ...rest }) => op(projectId, 'trim_clip', rest));
-  tool('split', 'Split clips at a timeline time. Without clipId every clip under that time is split.', { projectId: pid, time: z.number(), clipId: z.string().optional() }, ({ projectId, ...rest }) => op(projectId, 'split', rest));
-  tool('delete_clips', 'Delete clips. With ripple (default) the clips after them move left to close the gap.', { projectId: pid, clipIds: z.array(z.string()), ripple: z.boolean().optional() }, ({ projectId, ...rest }) => op(projectId, 'delete_clips', rest));
+  tool('trim_clip',"Trim the start or the end of a clip to a timeline time (edge 'start' cuts the beginning, 'end' cuts the end).", { projectId: pid, ...opShape('trim_clip') }, ({ projectId, ...rest }) => op(projectId, 'trim_clip', rest));
+  tool('split', 'Split clips at a timeline time. Without clipId every clip under that time is split.', { projectId: pid, ...opShape('split') }, ({ projectId, ...rest }) => op(projectId, 'split', rest));
+  tool('delete_clips', 'Delete clips. With ripple (default) the clips after them move left to close the gap.', { projectId: pid, ...opShape('delete_clips') }, ({ projectId, ...rest }) => op(projectId, 'delete_clips', rest));
   tool(
     'cut_range',
     'Remove a time range from the whole timeline (all tracks) and close the gap. This is the tool for cutting out a mistake or a boring part. When making several cuts, go from the end of the timeline to the start so earlier times stay valid.',
-    { projectId: pid, start: z.number(), end: z.number() },
+    { projectId: pid, ...opShape('cut_range') },
     ({ projectId, ...rest }) => op(projectId, 'cut_range', rest),
   );
   tool(
@@ -305,9 +309,9 @@ export function createMcp(base: string, token = '', source: 'agent' | 'mcp' = 'm
     { projectId: pid, start: z.number(), end: z.number(), title: z.string().optional(), width: z.number().optional(), height: z.number().optional(), reframe: z.boolean().optional().describe('Default true') },
     ({ projectId, ...rest }) => api('POST', `/api/projects/${projectId}/make-short`, rest).then((j) => waitJob(j.id)),
   );
-  tool('add_track', 'Add a layer. Video tracks hold video and images, text tracks hold titles.', { projectId: pid, kind: z.enum(['video', 'audio', 'text', 'caption']), name: z.string().optional() }, ({ projectId, ...rest }) => op(projectId, 'add_track', rest));
-  tool('remove_track', 'Delete a layer and its clips.', { projectId: pid, trackId: z.string() }, ({ projectId, ...rest }) => op(projectId, 'remove_track', rest));
-  tool('update_track', 'Rename, mute or hide a track. patch: { name, muted, hidden }.', { projectId: pid, trackId: z.string(), patch: z.record(z.string(), z.any()) }, ({ projectId, ...rest }) => op(projectId, 'update_track', rest));
+  tool('add_track', 'Add a layer. Video tracks hold video and images, text tracks hold titles.', { projectId: pid, ...opShape('add_track') }, ({ projectId, ...rest }) => op(projectId, 'add_track', rest));
+  tool('remove_track', 'Delete a layer and its clips.', { projectId: pid, ...opShape('remove_track') }, ({ projectId, ...rest }) => op(projectId, 'remove_track', rest));
+  tool('update_track', 'Rename, mute or hide a track. patch: { name, muted, hidden }.', { projectId: pid, ...opShape('update_track') }, ({ projectId, ...rest }) => op(projectId, 'update_track', rest));
   tool(
     'get_transcript',
     'Transcribe the speech on the timeline (Hebrew or English) and return it as lines with timeline times. Use it to decide what to cut. The first call for a file takes a while.',
@@ -323,7 +327,7 @@ export function createMcp(base: string, token = '', source: 'agent' | 'mcp' = 'm
   tool(
     'set_caption_style',
     'Restyle or reposition all captions. transform: {x, y, scale}. style overrides: fontFamily, fontSize, color, highlight (none|color|box|reveal), highlightColor...',
-    { projectId: pid, preset: z.string().optional(), style: z.record(z.string(), z.any()).optional(), transform: z.record(z.string(), z.any()).optional() },
+    { projectId: pid, ...opShape('set_caption_style') },
     ({ projectId, ...rest }) => op(projectId, 'set_caption_style', rest),
   );
   tool(
@@ -334,9 +338,9 @@ export function createMcp(base: string, token = '', source: 'agent' | 'mcp' = 'm
   );
   tool('get_captions','List every caption with its id, start, end and text. Use it to proofread the transcription.', { projectId: pid }, (a) => api('GET', `/api/projects/${a.projectId}/captions`));
   tool('edit_caption', 'Correct the text of one caption. Word timings are kept when the number of words stays the same.', { projectId: pid, clipId: z.string(), text: z.string() }, (a) => op(a.projectId, 'update_clip', { clipId: a.clipId, patch: { text: a.text } }));
-  tool('replace_in_captions', 'Replace a word or phrase in all captions at once, e.g. a name the transcription keeps getting wrong.', { projectId: pid, find: z.string(), replace: z.string() }, ({ projectId, ...rest }) => op(projectId, 'replace_in_captions', rest));
-  tool('add_caption', 'Add a caption by hand at a timeline time.', { projectId: pid, start: z.number(), text: z.string(), duration: z.number().optional() }, ({ projectId, ...rest }) => op(projectId, 'add_caption', rest));
-  tool('merge_captions', 'Join a caption with the one after it.', { projectId: pid, clipId: z.string() }, ({ projectId, ...rest }) => op(projectId, 'merge_captions', rest));
+  tool('replace_in_captions', 'Replace a word or phrase in all captions at once, e.g. a name the transcription keeps getting wrong.', { projectId: pid, ...opShape('replace_in_captions') }, ({ projectId, ...rest }) => op(projectId, 'replace_in_captions', rest));
+  tool('add_caption', 'Add a caption by hand at a timeline time.', { projectId: pid, ...opShape('add_caption') }, ({ projectId, ...rest }) => op(projectId, 'add_caption', rest));
+  tool('merge_captions', 'Join a caption with the one after it.', { projectId: pid, ...opShape('merge_captions') }, ({ projectId, ...rest }) => op(projectId, 'merge_captions', rest));
   tool('add_sfx', `Add a built-in sound effect at a timeline time. Sounds: ${SFX.map((s) => s.id).join(', ')}.`, { projectId: pid, sfx: z.string(), start: z.number(), volume: z.number().optional() }, ({ projectId, ...rest }) => api('POST', `/api/projects/${projectId}/sfx`, rest));
   tool(
     'list_voices',

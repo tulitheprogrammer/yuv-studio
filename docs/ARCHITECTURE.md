@@ -69,6 +69,7 @@ flowchart LR
 | Project files, cache, event bus, jobs | `server/store.ts` |
 | Project model shared by UI, API, MCP and exporter | `shared/types.ts` |
 | Edit operations | `shared/ops.ts` |
+| What each op's arguments may be (one table, used by REST and MCP) | `shared/op-schemas.ts` |
 | MCP tools | `server/mcp.ts`, `server/mcp-stdio.ts` |
 | Editor UI | `src/` |
 | Probing, thumbnails, waveform peaks, proxies | `server/media.ts` |
@@ -78,6 +79,8 @@ flowchart LR
 There is one project model (`shared/types.ts`) and one set of edit functions (`shared/ops.ts`). The editor imports those functions and runs them in the browser, then saves the whole timeline. REST clients post an op by name to `/api/projects/{id}/ops`, where the server runs the same function on its stored copy. Each MCP tool is a thin wrapper that calls the REST API over loopback, so an agent's edit takes the REST path too.
 
 Every save bumps the project's `rev` and emits a `project` event carrying the id of whoever made the change. The open editor listens on SSE and reloads the project when the change came from someone else. Its own saves carry its client id in the `x-client-id` header, so it ignores them.
+
+Both of those doors check an op's arguments before anything runs, against one table, `shared/op-schemas.ts`. The REST route uses it directly and answers `400` with an error that names the field; each MCP tool uses the same entry as its `inputSchema`, so the MCP SDK rejects a bad argument with `-32602`. Because there is one table, a field one door accepts the other accepts too.
 
 ```mermaid
 sequenceDiagram
@@ -116,6 +119,7 @@ sequenceDiagram
 | Part | Where it lives |
 |---|---|
 | Op table `OPS` and the functions behind it | `shared/ops.ts` |
+| The arguments each op accepts, shared by the REST route and the MCP tools | `shared/op-schemas.ts` |
 | UI store: local edit, debounced save, undo, SSE listener | `src/store.ts` |
 | UI HTTP client and `clientId` | `src/api.ts` |
 | UI actions that call ops or the server | `src/actions.ts`, `src/components/` |

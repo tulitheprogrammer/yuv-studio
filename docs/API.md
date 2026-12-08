@@ -34,6 +34,8 @@ From the same machine no authentication is needed. Through a public address ever
 
 `POST /api/projects/:id/ops` runs one operation, `{ "op": "...", "args": { ... } }`, or several in order, `{ "ops": [ ... ] }`. A batch is all or nothing: if one operation fails, none is saved.
 
+Arguments are checked before anything runs, against the same schemas the MCP tools use (`shared/op-schemas.ts`). A bad argument, an unknown op, or a wrong type is a `400` whose `error` names the entry and the field, e.g. `Invalid args for "add_clip": start: Invalid input: expected number, received string` (a batch prefixes the entry, `ops[1]: ...`). An argument the schema does not know is passed through, and numbers also accept a numeric string (`"1.5"`), which is what the operations themselves have always accepted.
+
 | op | args |
 |---|---|
 | `set_project` | `name?`, `width?`, `height?`, `fps?` |

@@ -1,6 +1,7 @@
 // Checks insert-drag and speed changes (shared/ops.ts): clips make room the way an editor user expects.
 // Run: npm run test:edit
 import { OPS, addCaption, addMediaClip, addTextClip, addTrack, copyCaptionTrack, insertClip, moveClipToNewTrack, newProject, placeClip, setCaptionPreset, setCaptionTexts, setClipSpeed } from '../shared/ops';
+import { OP_ARGS, checkOpArgs } from '../shared/op-schemas';
 import { applyStarter } from '../shared/starters';
 import type { Project } from '../shared/types';
 
@@ -131,6 +132,21 @@ const order = (p: Project, trackId: string, ids: string[]) => p.tracks.find((t) 
   const cap = p.tracks.find((t) => t.kind === 'caption')!;
   const titles = p.tracks.filter((t) => t.kind === 'text').flatMap((t) => t.clips);
   ok(p.width === 1080 && p.height === 1920 && p.layout === 'stack' && cap.captionPreset === 'night' && titles.length === 2 && titles.some((c) => c.text === 'מנחה'), `podcast starter: ${p.width}x${p.height}, ${p.layout}, ${titles.map((c) => c.text).join(' + ')}`);
+}
+{
+  // The shared op schemas (shared/op-schemas.ts) are what the REST ops route and the MCP tools both validate
+  // with. A bad time must be refused, and everything the ops have always accepted must stay accepted.
+  ok(Object.keys(OP_ARGS).length === Object.keys(OPS).length && Object.keys(OP_ARGS).every((k) => k in OPS), `every op has one schema (${Object.keys(OP_ARGS).length})`);
+  const bad = checkOpArgs('add_clip', { assetId: 'a', start: 'abc', duration: 'xyz' });
+  ok(!bad.ok && bad.error.includes('start') && bad.error.includes('expected number'), `add_clip refuses "abc" and names the field (${bad.ok ? 'accepted' : bad.error})`);
+  ok(checkOpArgs('add_clip', { assetId: 'a', start: 1, duration: 2 }).ok, 'add_clip takes numbers');
+  ok(checkOpArgs('add_clip', { assetId: 'a', start: '1.5' }).ok, 'add_clip still takes a numeric string (the op reads it with Number)');
+  ok(checkOpArgs('add_clip', { assetId: 'a', start: null, trackId: null }).ok, 'add_clip still takes null for an optional (the op defaults it)');
+  ok(checkOpArgs('cut_range', { start: 1, end: 2, unknownField: { a: 1 } }).ok, 'an argument the schema does not know passes through');
+  ok(checkOpArgs('add_text', { text: 'h', start: 1, style: { animIn: 'pop', highlight: 'box' } }).ok, 'text style stays lenient');
+  ok(!checkOpArgs('nope', {}).ok, 'an unknown op is refused');
+  const missing = checkOpArgs('add_clip', {});
+  ok(!missing.ok && missing.error.includes('assetId'), `a missing required argument is named (${missing.ok ? 'accepted' : missing.error})`);
 }
 console.log(fail ? `${fail} FAILED` : 'all passed');
 process.exit(fail ? 1 : 0);

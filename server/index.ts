@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { OPS, addMediaClip, addOverlayClip, applyLayout, buildCaptions, copyCaptionTrack, findSilences, setCaptionTexts, listCaptions, newProject, removeSilences, summarize, timelineWords, toSrt } from '../shared/ops';
 import type { OpName, Peaks } from '../shared/ops';
+import { OP_NAMES, checkOpArgs } from '../shared/op-schemas';
 import { CAPTION_PRESETS, FX_PRESETS, SFX, TITLE_PRESETS, TRANSITIONS } from '../shared/presets';
 import type { Asset, Project, Word } from '../shared/types';
 import { uid } from '../shared/types';
@@ -313,23 +314,32 @@ app.delete(
 app.post(
   '/api/projects/:id/ops',
   wrap(async (req) => {
-    const list: { op: OpName; args?: any }[] = req.body.ops || [req.body];
+    const b = req.body || {};
+    // A batch is all or nothing: every entry is checked against the shared op schemas (shared/op-schemas.ts,
+    // the same map the MCP tools use) before anything runs, and the error names the entry and the field.
+    if (b.ops != null && !Array.isArray(b.ops)) fail('"ops" must be a list of { op, args } entries.');
+    const list: { op: OpName; args?: any }[] = Array.isArray(b.ops) ? b.ops : [b];
+    list.forEach((o, i) => {
+      const where = Array.isArray(b.ops) ? `ops[${i}]: ` : '';
+      if (!o || typeof o !== 'object') fail(`${where}each entry must be an object with an "op" name and optional "args".`);
+      if (typeof o.op !== 'string' || !o.op) fail(`${where}"op" must be an op name. Use one of: ${OP_NAMES.join(', ')}.`);
+      const check = checkOpArgs(o.op, o.args ?? {});
+      if (!check.ok) fail(where + check.error);
+    });
     await ensureFonts(list.map((o) => o.args?.style?.fontFamily || o.args?.patch?.style?.fontFamily));
     const results = mutate(
       pid(req),
       (p) =>
         list.map((o) => {
-          const fn = OPS[o.op];
-          if (!fn) throw new Error(`Unknown op "${o.op}". Available: ${Object.keys(OPS).join(', ')}`);
           const args = o.args || {};
           const df = loadSettings().defaultFont;
           // the default font is for projects without a brand; a brand's own fonts win
           if (o.op === 'add_text' && df && !p.brand && !args.style?.fontFamily) args.style = { ...(args.style || {}), fontFamily: df };
-          return fn(p, args);
+          return OPS[o.op](p, args);
         }),
       origin(req),
     );
-    return req.body.ops ? { results } : { result: results[0] };
+    return Array.isArray(b.ops) ? { results } : { result: results[0] };
   }),
 );
 
