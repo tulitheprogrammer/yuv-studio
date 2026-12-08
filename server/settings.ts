@@ -31,6 +31,15 @@ export interface Settings {
     pexelsKey: string;
     pixabayKey: string;
   };
+  /** Preview proxies: browser-friendly copies of sources a browser cannot play well. */
+  proxy: {
+    /** Build preview proxies at all. */
+    enabled: boolean;
+    /** Target proxy height: 'auto' picks by source height; otherwise a fixed cap (never upscales). */
+    height: 'auto' | '2160' | '1080' | '720' | '540';
+    /** codec = only files browsers cannot play; highres = also tall sources; always = every video. */
+    trigger: 'codec' | 'highres' | 'always';
+  };
 }
 
 export const STT_DEFAULTS: Record<SttProvider, { baseUrl: string; model: string; env: string; label: string }> = {
@@ -46,8 +55,13 @@ const defaults = (): Settings => ({
   transcription: { engine: 'auto', provider: 'openai', apiKey: '', baseUrl: '', model: '' },
   voice: { apiKey: '', model: '', voiceId: '', voiceName: '' },
   stock: { pexelsKey: '', pixabayKey: '' },
+  // These defaults reproduce the old hardcoded proxy behaviour, so nothing changes until someone opts in.
+  proxy: { enabled: true, height: '1080', trigger: 'codec' },
   defaultFont: '',
 });
+
+export const PROXY_HEIGHTS = ['auto', '2160', '1080', '720', '540'] as const;
+export const PROXY_TRIGGERS = ['codec', 'highres', 'always'] as const;
 
 export function loadSettings(): Settings {
   const s = defaults();
@@ -56,12 +70,17 @@ export function loadSettings(): Settings {
     Object.assign(s.transcription, saved.transcription || {});
     Object.assign(s.voice, saved.voice || {});
     Object.assign(s.stock, saved.stock || {});
+    Object.assign(s.proxy, saved.proxy || {});
+    // Hand-edited files can hold anything: keep the block usable whatever it says.
+    if (typeof s.proxy.enabled !== 'boolean') s.proxy.enabled = true;
+    if (!PROXY_HEIGHTS.includes(s.proxy.height)) s.proxy.height = '1080';
+    if (!PROXY_TRIGGERS.includes(s.proxy.trigger)) s.proxy.trigger = 'codec';
     if (typeof saved.defaultFont === 'string') s.defaultFont = saved.defaultFont;
   } catch {}
   return s;
 }
 
-export function saveSettings(patch: { transcription?: Partial<Settings['transcription']>; voice?: Partial<Settings['voice']>; stock?: Partial<Settings['stock']>; defaultFont?: string }) {
+export function saveSettings(patch: { transcription?: Partial<Settings['transcription']>; voice?: Partial<Settings['voice']>; stock?: Partial<Settings['stock']>; defaultFont?: string; proxy?: Partial<Settings['proxy']> }) {
   const s = loadSettings();
   const t = patch.transcription || {};
   if (t.engine && ['auto', 'local', 'cloud'].includes(t.engine)) s.transcription.engine = t.engine;
@@ -82,6 +101,10 @@ export function saveSettings(patch: { transcription?: Partial<Settings['transcri
   const k = patch.stock || {};
   if (typeof k.pexelsKey === 'string') s.stock.pexelsKey = k.pexelsKey.trim();
   if (typeof k.pixabayKey === 'string') s.stock.pixabayKey = k.pixabayKey.trim();
+  const x = patch.proxy || {};
+  if (typeof x.enabled === 'boolean') s.proxy.enabled = x.enabled;
+  if (x.height && (PROXY_HEIGHTS as readonly string[]).includes(x.height)) s.proxy.height = x.height;
+  if (x.trigger && (PROXY_TRIGGERS as readonly string[]).includes(x.trigger)) s.proxy.trigger = x.trigger;
   // The file holds API keys: owner-only where the OS supports it.
   fs.writeFileSync(FILE, JSON.stringify(s, null, 2), { mode: 0o600 });
   return s;
@@ -117,5 +140,6 @@ export function publicSettings() {
     transcription: { engine: s.transcription.engine, provider: s.transcription.provider, baseUrl: s.transcription.baseUrl, model: s.transcription.model, hasKey: !!c.apiKey, keyHint: c.apiKey ? `…${c.apiKey.slice(-4)}` : '', defaultModel: STT_DEFAULTS[s.transcription.provider].model },
     defaultFont: s.defaultFont,
     voice: { hasKey: !!v.apiKey, keyHint: v.apiKey ? `…${v.apiKey.slice(-4)}` : '', model: s.voice.model, defaultModel: VOICE_DEFAULT_MODEL, voiceId: v.voiceId, voiceName: v.voiceName },
+    proxy: { enabled: s.proxy.enabled, height: s.proxy.height, trigger: s.proxy.trigger },
   };
 }

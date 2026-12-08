@@ -3,6 +3,11 @@
 export type TrackKind = 'video' | 'audio' | 'text' | 'caption';
 export type ClipType = 'video' | 'image' | 'audio' | 'text' | 'caption';
 
+/** Where an asset's preview proxy is in its lifecycle. */
+export type ProxyStatus = 'none' | 'queued' | 'building' | 'ready' | 'error';
+/** Why a preview proxy is (or was) built. `manual` = the `always` trigger chose it with no specific fault. */
+export type ProxyReason = 'codec' | 'container' | 'bitdepth' | 'resolution' | 'manual';
+
 export interface Asset {
   id: string;
   name: string;
@@ -11,6 +16,12 @@ export interface Asset {
   path: string;
   /** Absolute path of a browser-friendly proxy, when the source can't play in a browser. */
   proxy?: string;
+  /** Proxy lifecycle. Absent in projects saved before proxies had a state: use `proxyState()`. */
+  proxyStatus?: ProxyStatus;
+  /** Height of the built proxy, in pixels. */
+  proxyHeight?: number;
+  /** What made a proxy necessary. */
+  proxyReason?: ProxyReason;
   duration: number;
   width?: number;
   height?: number;
@@ -24,6 +35,12 @@ export interface Asset {
   /** Stock media: where it came from, and the credit line its licence asks for (empty = none needed). */
   source?: { name: string; url: string; license: string; credit: string };
 }
+
+/**
+ * Proxy state of an asset, for projects saved before `proxyStatus` existed too:
+ * a proxy path with no status is a finished proxy.
+ */
+export const proxyState = (a: Asset): ProxyStatus => a.proxyStatus ?? (a.proxy ? 'ready' : 'none');
 
 /** How a video layer mixes with what is under it. `screen` keeps the light (light leaks, dust, flares on black). */
 export type BlendMode = 'normal' | 'screen' | 'multiply' | 'overlay' | 'lighten';
