@@ -2,15 +2,23 @@
 //
 // Both doors into the timeline read this file: the REST route POST /api/projects/:id/ops validates its
 // arguments with it (server/index.ts), and the MCP tools build their inputSchema from it (server/mcp.ts).
-// There is no second shape list, so an argument one door rejects the other rejects too.
+// There is no second shape list, so a field one door accepts the other accepts too.
 //
-// The operations themselves are the source of truth, and two of their long-standing habits are part of
-// what they accept, not bugs to tighten away:
+// A shape here is deliberately no stricter than the operation behind it. Where the operation tolerates
+// something - an optional argument it defaults, a number sent as a numeric string - the shape tolerates
+// it too, because a caller that works today must keep working. What the shapes are for is the argument
+// that is simply wrong: a time of "abc", a layout name that does not exist, a blend mode that is not one.
+//
+// Three habits of the operations are part of what they accept:
 //  - Optional fields are read with `?? default`, so a client may send null for "not set". Optional
-//    fields here are therefore nullish.
+//    fields here are nullish.
 //  - Numbers are read with Number() and ordinary arithmetic, so "1.5" has always worked. Numbers here
-//    take a number, or a string that is exactly a number. A string that is not a number is passed
-//    through unchanged, so it fails with the usual `expected number, received string`.
+//    take a number, or a string that is exactly a number. A string that is not a number is left as it
+//    is, so it fails with the usual `expected number, received string`.
+//  - A few fields are required by the operation to exist, but default them when absent (a clip patch,
+//    a caption's text, a list of clips to delete). The MCP tools keep those required to match the
+//    documented tool surface; the REST route fills the same default the operation would, and
+//    `REST_DEFAULTS` below is that list, in one place.
 // Objects are loose: a key this map does not know reaches the operation untouched, so an argument added
 // later needs no change here to keep working. Validation never rewrites the arguments (the doors pass the
 // original args on), so nothing that arrives today arrives differently.
@@ -186,17 +194,43 @@ export const OP_NAMES = Object.keys(OP_ARGS) as OpName[];
 
 export const isOpName = (name: unknown): name is OpName => typeof name === 'string' && Object.hasOwn(OP_ARGS, name);
 
+/**
+ * Arguments an operation defaults when they are absent, but which the MCP tools declare required (and
+ * have for as long as they have existed). The REST route fills these before checking, so it accepts
+ * exactly the calls the operations accept, e.g. `update_clip` with no patch, `delete_clips` with no
+ * list, or a caption with no text. The MCP tools do not need this: the SDK rejects the absence first.
+ */
+export const REST_DEFAULTS: Partial<Record<OpName, Record<string, unknown>>> = {
+  add_text: { text: '' },
+  update_clip: { patch: {} },
+  update_track: { patch: {} },
+  delete_clips: { clipIds: [] },
+  add_caption: { text: '' },
+  replace_in_captions: { replace: '' },
+};
+
+/** Fill the defaults the operations themselves apply, without touching anything that was sent. */
+export function withRestDefaults(name: string, args: unknown): Record<string, unknown> {
+  const given = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
+  const defaults = isOpName(name) ? REST_DEFAULTS[name] : undefined;
+  if (!defaults) return given;
+  const out = { ...given };
+  for (const [key, value] of Object.entries(defaults)) if (out[key] === undefined) out[key] = value;
+  return out;
+}
+
 export type OpArgsCheck = { ok: true } | { ok: false; error: string };
 
 /**
- * Validate the arguments of one op, e.g. for the REST route, which names the offending field:
+ * Validate the arguments of one op the way the REST route does, i.e. with the defaults the operation
+ * itself applies, and name the offending field:
  * `Invalid args for "add_clip": start: Invalid input: expected number, received string`.
  * The MCP tools do not call this; they use OP_ARGS directly as their inputSchema, so the MCP SDK
  * reports the very same zod message inside its -32602.
  */
 export function checkOpArgs(name: string, args: unknown): OpArgsCheck {
   if (!isOpName(name)) return { ok: false, error: `Unknown op "${name}". Available: ${OP_NAMES.join(', ')}` };
-  const parsed = OP_ARGS[name].safeParse(args ?? {});
+  const parsed = OP_ARGS[name].safeParse(withRestDefaults(name, args));
   if (parsed.success) return { ok: true };
   const issues = parsed.error.issues;
   const fields = issues.slice(0, 3).map((i) => `${i.path.length ? i.path.join('.') : 'args'}: ${i.message}`);

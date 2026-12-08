@@ -147,6 +147,21 @@ const order = (p: Project, trackId: string, ids: string[]) => p.tracks.find((t) 
   ok(!checkOpArgs('nope', {}).ok, 'an unknown op is refused');
   const missing = checkOpArgs('add_clip', {});
   ok(!missing.ok && missing.error.includes('assetId'), `a missing required argument is named (${missing.ok ? 'accepted' : missing.error})`);
+  // Arguments the operations default or coerce themselves must stay accepted by both doors.
+  const tolerant: [string, any][] = [
+    ['update_clip', { clipId: 'c' }],
+    ['update_track', { trackId: 't' }],
+    ['delete_clips', {}],
+    ['add_caption', { start: 1 }],
+    ['add_text', { start: 1 }],
+    ['replace_in_captions', { find: 'x' }],
+  ];
+  for (const [name, args] of tolerant) ok(checkOpArgs(name, args).ok, `${name} takes its arguments as the op does (${JSON.stringify(args)})`);
+  // The one place the schema is on purpose stricter than the op, which would coerce a number with
+  // String(): a number where text belongs is a caller mistake worth hearing about.
+  const coerced = checkOpArgs('replace_in_captions', { find: 'x', replace: 42 });
+  ok(!coerced.ok && coerced.error.includes('replace'), `a number in a text field is reported, not coerced (${coerced.ok ? 'accepted' : coerced.error})`);
+  ok(!checkOpArgs('replace_in_captions', { find: 42, replace: 'x' }).ok, 'a required string is still a string (find)');
 }
 console.log(fail ? `${fail} FAILED` : 'all passed');
 process.exit(fail ? 1 : 0);

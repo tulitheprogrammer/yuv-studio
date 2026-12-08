@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { OPS, addMediaClip, addOverlayClip, applyLayout, buildCaptions, copyCaptionTrack, findSilences, setCaptionTexts, listCaptions, newProject, removeSilences, summarize, timelineWords, toSrt } from '../shared/ops';
 import type { OpName, Peaks } from '../shared/ops';
-import { OP_NAMES, checkOpArgs } from '../shared/op-schemas';
+import { OP_NAMES, checkOpArgs, withRestDefaults } from '../shared/op-schemas';
 import { CAPTION_PRESETS, FX_PRESETS, SFX, TITLE_PRESETS, TRANSITIONS } from '../shared/presets';
 import type { Asset, Project, Word } from '../shared/types';
 import { uid } from '../shared/types';
@@ -326,11 +326,14 @@ app.post(
       const check = checkOpArgs(o.op, o.args ?? {});
       if (!check.ok) fail(where + check.error);
     });
-    await ensureFonts(list.map((o) => o.args?.style?.fontFamily || o.args?.patch?.style?.fontFamily));
+    // The same defaults the operations apply themselves (shared/op-schemas.ts), so what the check
+    // accepted is what gets run.
+    const calls = list.map((o) => ({ op: o.op, args: withRestDefaults(o.op, o.args) as any }));
+    await ensureFonts(calls.map((o) => o.args?.style?.fontFamily || o.args?.patch?.style?.fontFamily));
     const results = mutate(
       pid(req),
       (p) =>
-        list.map((o) => {
+        calls.map((o) => {
           const args = o.args || {};
           const df = loadSettings().defaultFont;
           // the default font is for projects without a brand; a brand's own fonts win
